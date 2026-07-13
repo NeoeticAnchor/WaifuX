@@ -92,3 +92,6 @@ Resources/assets/
 node_modules/
 package-lock.json
 package.json
+
+# Local non-indexed Xcode build cache
+build.noindex/

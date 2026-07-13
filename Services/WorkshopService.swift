@@ -1683,16 +1683,44 @@ class WorkshopService: ObservableObject {
         }
     }
 
+    /// 在 SteamCMD 下载失败后执行保守恢复流程。
+    /// - 作用：针对 SteamCMD 常见的 99% 超时/收尾未完成问题，复用当前账号会话多次续跑同一个 Workshop 下载任务。
+    /// - 输入：`error` 来自本次 SteamCMD 下载；`workshopID` 是 Wallpaper Engine Workshop 项；`username` 是本地保存的 Steam 用户名；`progressHandler` 用于把续跑过程中的进度继续回传给下载队列。
+    /// - 输出：下载成功时返回已落盘的 content 目录；恢复失败时交给会话探测和直连兜底诊断，最终抛出面向用户的 `WorkshopError`。
+    /// - 调用方式：由 `downloadWorkshopItem` 捕获单次下载错误后异步调用。
+    /// - 调用方：SteamCMD Workshop 下载队列和等待登录后的自动续跑流程。
+    /// - 副作用：会再次启动 SteamCMD、读写 Workshop 下载目录、记录下载诊断日志，并可能触发后续网络路线诊断。
+    /// - 失败处理：仅对下载收尾/进程超时类错误重试；账号、权限、Guard 等不可恢复错误保持原始语义并进入诊断流程。
     private func recoverWorkshopDownloadFailure(
         _ error: WorkshopError,
         workshopID: String,
         username: String,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
-        if case .downloadIncomplete = error {
-            AppLogger.info(.download, "Workshop 内容不完整，使用当前会话重试一次", metadata: [
-                "workshopID": workshopID
+        guard Self.shouldRetryWorkshopDownload(error) else {
+            return try await diagnoseWorkshopDownloadFailure(
+                error,
+                workshopID: workshopID,
+                username: username,
+                route: .configured,
+                allowDirectFallback: true,
+                progressHandler: progressHandler
+            )
+        }
+
+        // SteamCMD 弱网下会先把内容留在 downloads/，下一次同命令才会搬入 content/。
+        // 这里保留 fork 里的多次续跑窗口，但不回退到旧版明文密码登录流程。
+        let maxRetries = 6
+        var lastError = error
+
+        for attempt in 1...maxRetries {
+            AppLogger.info(.download, "Workshop 下载未完成，使用当前会话续跑", metadata: [
+                "workshopID": workshopID,
+                "attempt": attempt,
+                "maxRetries": maxRetries,
+                "error": lastError.localizedDescription
             ])
+
             do {
                 return try await downloadWorkshopItemOnce(
                     workshopID: workshopID,
@@ -1701,25 +1729,47 @@ class WorkshopService: ObservableObject {
                     progressHandler: progressHandler
                 )
             } catch let retryError as WorkshopError {
-                return try await diagnoseWorkshopDownloadFailure(
-                    retryError,
-                    workshopID: workshopID,
-                    username: username,
-                    route: .configured,
-                    allowDirectFallback: true,
-                    progressHandler: progressHandler
-                )
+                lastError = retryError
+                guard Self.shouldRetryWorkshopDownload(retryError), attempt < maxRetries else {
+                    return try await diagnoseWorkshopDownloadFailure(
+                        retryError,
+                        workshopID: workshopID,
+                        username: username,
+                        route: .configured,
+                        allowDirectFallback: true,
+                        progressHandler: progressHandler
+                    )
+                }
+            } catch {
+                throw error
             }
         }
 
         return try await diagnoseWorkshopDownloadFailure(
-            error,
+            lastError,
             workshopID: workshopID,
             username: username,
             route: .configured,
             allowDirectFallback: true,
             progressHandler: progressHandler
         )
+    }
+
+    /// 判断一个 SteamCMD 错误是否适合立即用同一会话续跑。
+    /// - 作用：把“下载内容已部分落盘但 SteamCMD 未完成收尾”的情况与账号/权限/Guard 错误分开。
+    /// - 输入：`error` 是 `downloadWorkshopItemOnce` 抛出的结构化下载错误。
+    /// - 输出：返回 `true` 表示可以重复执行同一个 SteamCMD 下载命令；返回 `false` 表示应进入会话探测或直接向用户报告。
+    /// - 调用方式：由 `recoverWorkshopDownloadFailure` 在首次失败和每次续跑失败后同步调用。
+    /// - 调用方：SteamCMD Workshop 下载恢复流程。
+    /// - 副作用：无；只读取错误枚举，不访问网络、文件或全局状态。
+    /// - 失败处理：未知错误默认不可续跑，避免把账号、权限或作品不可见问题静默伪装成网络波动。
+    nonisolated private static func shouldRetryWorkshopDownload(_ error: WorkshopError) -> Bool {
+        switch error {
+        case .timeout, .downloadIncomplete:
+            return true
+        default:
+            return false
+        }
     }
 
     private func diagnoseWorkshopDownloadFailure(
