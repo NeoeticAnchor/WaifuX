@@ -5,7 +5,6 @@ import Kingfisher
 import ExceptionHandling
 import WebKit
 import Darwin
-import Sparkle
 
 func frameInterpolationDebugPrint(_ message: String) {
     NSLog("[VideoWallpaperManager] [FrameInterpolation] \(message)")
@@ -298,7 +297,7 @@ struct WaifuXApp {
 }
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcurrency SPUStandardUserDriverDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow?
     // ⚠️ 延迟初始化 SettingsViewModel，不在 AppDelegate 属性初始化阶段创建
     // 避免其 @Published didSet 在 applicationDidFinishLaunching 之前写 UserDefaults
@@ -306,10 +305,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     private var settingsWindowController: NSWindowController?
     /// 窗口隐藏后延迟释放视图树的任务，用于回收 IOSurface / CoreAnimation 等系统图形缓存
     private var delayedReleaseTask: Task<Void, Never>?
-    /// Sparkle 自动更新控制器（检测 + 内置弹窗 + 自动安装）
-    private var updaterController: SPUStandardUpdaterController!
-    /// 更新检查期间暂时隐藏设置窗口，避免其浮动层级遮挡 Sparkle 的状态或结果窗口。
-    private var shouldRestoreSettingsWindowAfterUpdateCheck = false
+    /// 上游发布检查器：只提示上游有更新，不下载、不安装官方 DMG，保护本地 fork 魔改版。
+    private let updateChecker = UpdateChecker()
+    /// 当前手动检查更新任务，避免用户连续点击时并发请求 upstream appcast。
+    private var updateCheckTask: Task<Void, Never>?
     /// 静态访问器，供 Settings 等外部触发更新检查
     static var shared: AppDelegate?
 
@@ -364,12 +363,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         // _postWindowNeedsLayout 在 _layoutViewTree 期间被触发时会抛出此异常
         setupLayoutExceptionHandler()
 
-        // 初始化 Sparkle 自动更新（检测 + 内置弹窗 + 自动安装）
-        updaterController = SPUStandardUpdaterController(
-            startingUpdater: true,
-            updaterDelegate: nil,
-            userDriverDelegate: self
-        )
+        // 本地 fork 构建不启动 Sparkle，避免官方自动更新流程下载并覆盖魔改版。
 
         // 1. 初始化状态栏控制器（轻量级，不阻塞）
         StatusBarController.shared.configure(
@@ -468,50 +462,94 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         // 预先在后台线程解压内嵌 assets（wallpaper-wgpu 渲染依赖），避免首次设置壁纸时阻塞主线程
         WallpaperEngineEmbeddedAssets.prepareAssetsInBackground()
 
-        // Sparkle 自动按 SUScheduledCheckInterval (24h) 检查更新，无需手动触发
+        // 本地 fork 构建不做启动自动更新检查；用户需要时通过设置页/状态栏手动检查 upstream 发布。
     }
 
-    /// 触发 Sparkle 更新检查（供 Settings "检查更新" 按钮调用）
+    /// 手动检查 upstream 是否已有新发布，并提醒用户回仓库 rebase。
+    ///
+    /// 作用：替代 Sparkle 的官方 DMG 下载/安装入口，只展示“有上游更新，请 rebase 后重新构建”的提示。
+    /// 输入：无显式参数；当前版本来自 App bundle 的 CFBundleShortVersionString。
+    /// 输出：通过 NSAlert 展示检查结果；不会返回业务值。
+    /// 调用方式：设置页按钮或状态栏菜单由用户主动触发。
+    /// 调用方：SettingsView、StatusBarController。
+    /// 副作用：只发起 upstream appcast 只读网络请求并展示本地弹窗，不下载、不安装、不写入本地仓库。
+    /// 失败处理：网络或解析失败会展示错误原因，并提示用户可直接在仓库执行 fetch/rebase。
     func checkForUpdates() {
-        if let settingsWindow = settingsWindowController?.window, settingsWindow.isVisible {
-            shouldRestoreSettingsWindowAfterUpdateCheck = true
-            settingsWindow.orderOut(nil)
+        guard updateCheckTask == nil else {
+            presentUpdateNotice(
+                title: "正在检查上游更新",
+                message: "已经有一次检查更新请求在进行中，稍等一下。"
+            )
+            return
         }
-        updaterController.checkForUpdates(nil)
+
+        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        updateCheckTask = Task { [weak self] in
+            guard let self else { return }
+            defer { updateCheckTask = nil }
+
+            do {
+                let result = try await updateChecker.checkForUpstreamRelease(currentVersion: currentVersion)
+                presentUpdateCheckResult(result)
+            } catch {
+                presentUpdateNotice(
+                    title: "检查上游更新失败",
+                    message: "无法读取 upstream 更新源：\(error.localizedDescription)\n\n如果你怀疑已有新提交，请在仓库执行：\ncd /Users/ringo/NeoeticAnchor/project/WaifuX\ngit fetch --tags upstream && git rebase upstream/main"
+                )
+            }
+        }
     }
 
-    func standardUserDriverWillShowModalAlert() {
-        hideSettingsWindowForUpdateCheck()
+    /// 展示上游发布检查结果。
+    ///
+    /// 作用：把只读检查结果转换成用户可操作的 rebase 提示。
+    /// 输入：UpdateChecker 返回的当前版本、上游版本、发布时间和状态。
+    /// 输出：NSAlert 弹窗；不修改应用状态。
+    /// 调用方式：checkForUpdates 的异步任务完成后在主线程调用。
+    /// 调用方：AppDelegate.checkForUpdates。
+    /// 副作用：展示本地 UI 弹窗，不下载、不安装、不执行 git。
+    /// 失败处理：无；所有检查失败已在 checkForUpdates 中转为错误弹窗。
+    private func presentUpdateCheckResult(_ result: UpstreamUpdateCheckResult) {
+        switch result.status {
+        case .updateAvailable:
+            var message = "上游 WaifuX 已发布 \(result.latestVersion)，当前本地构建是 \(result.currentVersion)。\n\n这是 NeoeticAnchor fork 魔改版，不会自动下载或安装官方 DMG。请回仓库 rebase upstream/main 后重新构建。\n\n推荐命令：\ncd /Users/ringo/NeoeticAnchor/project/WaifuX\ngit fetch --tags upstream && git rebase upstream/main"
+            if let releaseTitle = result.releaseTitle {
+                message += "\n\n发布条目：\(releaseTitle)"
+            }
+            if let publishedAt = result.publishedAt {
+                message += "\n发布时间：\(publishedAt)"
+            }
+            message += "\n检查源：\(result.feedURL.absoluteString)"
+            presentUpdateNotice(title: "上游有更新，请 rebase", message: message)
+        case .upToDate:
+            presentUpdateNotice(
+                title: "当前发布版本已同步",
+                message: "当前本地构建版本 \(result.currentVersion) 不低于 upstream appcast 最新发布版本 \(result.latestVersion)。\n\n如果你要追最新源码提交，仍然可以在仓库执行：\ncd /Users/ringo/NeoeticAnchor/project/WaifuX\ngit fetch --tags upstream && git rebase upstream/main\n\n检查源：\(result.feedURL.absoluteString)"
+            )
+        }
     }
 
-    func standardUserDriverDidShowModalAlert() {
-        restoreSettingsWindowAfterUpdateCheck()
-    }
+    /// 展示检查更新相关提示。
+    ///
+    /// 作用：统一从设置窗口、主窗口或普通模态弹窗展示 rebase 提醒。
+    /// 输入：弹窗标题和正文，正文应直接说明是否需要 rebase。
+    /// 输出：NSAlert 展示结果；用户关闭后不触发后续动作。
+    /// 调用方式：检查更新入口同步或异步完成后调用。
+    /// 调用方：checkForUpdates、presentUpdateCheckResult。
+    /// 副作用：只展示 UI，不读写磁盘、不访问网络、不执行安装。
+    /// 失败处理：如果没有可挂载 sheet 的窗口，则退回普通 runModal。
+    private func presentUpdateNotice(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "知道了")
 
-    func standardUserDriverWillHandleShowingUpdate(
-        _ handleShowingUpdate: Bool,
-        forUpdate update: SUAppcastItem,
-        state: SPUUserUpdateState
-    ) {
-        guard handleShowingUpdate else { return }
-        hideSettingsWindowForUpdateCheck()
-    }
-
-    func standardUserDriverWillFinishUpdateSession() {
-        restoreSettingsWindowAfterUpdateCheck()
-    }
-
-    private func hideSettingsWindowForUpdateCheck() {
-        guard let settingsWindow = settingsWindowController?.window, settingsWindow.isVisible else { return }
-        shouldRestoreSettingsWindowAfterUpdateCheck = true
-        settingsWindow.orderOut(nil)
-    }
-
-    private func restoreSettingsWindowAfterUpdateCheck() {
-        guard shouldRestoreSettingsWindowAfterUpdateCheck else { return }
-        shouldRestoreSettingsWindowAfterUpdateCheck = false
-        guard let settingsWindow = settingsWindowController?.window else { return }
-        settingsWindow.makeKeyAndOrderFront(nil)
+        if let targetWindow = settingsWindowController?.window ?? window, targetWindow.isVisible {
+            alert.beginSheetModal(for: targetWindow)
+        } else {
+            alert.runModal()
+        }
     }
 
     // MARK: - 异步恢复所有数据（在窗口显示后执行，避免阻塞主线程）
@@ -618,7 +656,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
                             // 第6帧：其他状态
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                // Sparkle 自动处理更新检查，无需手动恢复缓存状态
+                                // 本地 fork 更新检查改为用户手动触发，不在启动恢复链路中插入自动更新会话。
 
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                                     WallpaperViewModel().restoreAPIKeyState()

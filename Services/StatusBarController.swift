@@ -1064,7 +1064,7 @@ final class StatusBarController: NSObject {
         quitHandler?()
     }
 
-    /// 触发 Sparkle 检查更新（UI 反馈由 Sparkle 内置弹窗处理）
+    /// 触发 upstream 发布检查（只提示有更新并提醒去 rebase）
     @objc private func checkForUpdates() {
         AppDelegate.shared?.checkForUpdates()
     }

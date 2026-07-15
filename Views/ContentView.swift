@@ -399,7 +399,7 @@ struct ContentView: View {
                 guessYouLikeVM.preload()
             }
 
-            // Sparkle 自动按 SUScheduledCheckInterval (24h) 检查更新，无需手动触发
+            // 本地 fork 不做启动自动更新检查，避免官方 DMG 覆盖魔改版。
         }
         .ignoresSafeArea()
         .applyTheme()

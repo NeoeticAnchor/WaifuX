@@ -1693,13 +1693,13 @@ private struct AboutSettingsTab: View {
         }
     }
 
-    // MARK: - 自动更新区域（Sparkle 驱动）
+    // MARK: - 上游更新提醒区域（仅提示 rebase）
 
     @ViewBuilder
     private var autoUpdateSection: some View {
         MacSettingsSection {
             VStack(alignment: .leading, spacing: 16) {
-                // 应用信息头部 + 检查更新按钮
+                // 应用信息头部 + 上游发布检查按钮
                 HStack(spacing: 14) {
                     Image(nsImage: NSApplication.shared.applicationIconImage)
                         .resizable()
@@ -1719,7 +1719,7 @@ private struct AboutSettingsTab: View {
 
                     Spacer()
 
-                    // 检查更新按钮（委托 Sparkle 处理）
+                    // 检查 upstream appcast，只提示有更新并提醒 rebase，不下载官方 DMG。
                     Button {
                         AppDelegate.shared?.checkForUpdates()
                     } label: {
