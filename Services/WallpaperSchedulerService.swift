@@ -670,11 +670,20 @@ class WallpaperSchedulerService: ObservableObject {
         }
     }
 
-    /// 用于同型号双屏分组：去掉 position 后缀，并尽量归一化到 vendor/model/name 粒度。
+    /// 用于同型号双屏分组：去掉 position 后缀，并尽量归一化到 vendor/model/内外置粒度。
     private func hardwareIdentityKey(for screen: NSScreen) -> String {
         hardwareIdentityKey(forFingerprint: screen.externalConnectionFingerprint)
     }
 
+    /// 归一化显示器硬件身份，用于同型号无序列号屏幕的迁移分组。
+    ///
+    /// 作用：把带 position、分辨率或旧版 localizedName 的历史指纹压缩到同一硬件族，供 orphan 配置按稳定屏幕顺序 1:1 迁移。
+    /// 输入：`fingerprint` 来自旧 displayFingerprints 或当前 NSScreen。
+    /// 输出：可比较的硬件分组 key；有序列号屏保留完整硬件标识，无序列号屏去掉不稳定名称段。
+    /// 调用方式：relinkDisplayConfigsByFingerprint 的第二轮分组同步调用。
+    /// 调用方：hardwareIdentityKey(for:) 和 relinkDisplayConfigsByFingerprint。
+    /// 副作用：无；只处理字符串。
+    /// 失败处理：无法识别格式时返回尽量清理后的原始 key，避免误合并未知设备。
     private func hardwareIdentityKey(forFingerprint fingerprint: String) -> String {
         var key = fingerprint
         if let range = key.range(of: ":position:") {
@@ -689,6 +698,14 @@ class WallpaperSchedulerService: ObservableObject {
                 range: NSRange(key.startIndex..., in: key),
                 withTemplate: ""
             )
+        }
+
+        let parts = key.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        if parts.count >= 6,
+           parts[0] == "cg",
+           parts[3] == "noserial",
+           let builtin = parts.last {
+            return "\(parts[0]):\(parts[1]):\(parts[2]):noserial:\(builtin)"
         }
         return key
     }

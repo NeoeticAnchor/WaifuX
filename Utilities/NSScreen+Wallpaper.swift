@@ -1,6 +1,14 @@
 import AppKit
 import CoreGraphics
 
+/// 屏幕身份工具。
+///
+/// 含义：集中生成壁纸、调度器和外接屏热插拔流程使用的屏幕身份字符串。
+/// 作用：隔离 macOS `NSScreenNumber`、EDID 序列号、桌面位置等不稳定字段，给上层服务提供可迁移的匹配 key。
+/// 作用域：仅在本机 WaifuX 运行期与 UserDefaults 持久化记录中使用，不作为跨设备同步 ID。
+/// 生命周期：随 App 进程加载；生成的字符串会被各服务保存到本机偏好设置，后续重连/重启时复用。
+/// 业务调用方：视频壁纸、静态壁纸、调度器、外接显示器连接协调器。
+/// 约束：新增格式必须兼容旧格式 alias，避免升级后丢失用户已有的显示器策略。
 enum WallpaperScreenIdentity {
     static func fingerprint(legacyFingerprint: String, hasHardwareSerial: Bool, position: CGPoint) -> String {
         guard !hasHardwareSerial else { return legacyFingerprint }
@@ -71,8 +79,14 @@ extension NSScreen {
         return CGDisplayIsBuiltin(CGDirectDisplayID(screenNumber.uint32Value)) != 0
     }
 
-    /// 热插拔检测使用的连接指纹。不要包含分辨率/缩放/位置，否则外接屏刚接入时
-    /// macOS 的模式协商或用户重排桌面时会把同一块显示器误判成新连接。
+    /// 热插拔检测使用的连接指纹。不要包含分辨率、缩放、位置或 localizedName。
+    ///
+    /// 作用：识别“同一块外接显示器是否再次连接”，避免 macOS 模式协商或显示器名称延迟填充时重复弹出新屏幕选择框。
+    /// 输入来源：CGDirectDisplayID 对应的厂商、型号、硬件序列号和内外置标记。
+    /// 输出：可持久化到 UserDefaults 的稳定字符串；无序列号屏幕使用厂商/型号级别的 best-effort 指纹。
+    /// 调用方：ExternalDisplayConnectionCoordinator、WallpaperSchedulerService 以及各壁纸恢复服务。
+    /// 副作用：无；只读取当前 NSScreen/CGDisplay 元数据。
+    /// 失败处理：拿不到 NSScreenNumber 时退回 fallback 名称，保证 AirPlay/虚拟屏仍能被记录。
     var externalConnectionFingerprint: String {
         guard let screenNumber = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
             return "fallback:\(localizedName)"
@@ -87,7 +101,33 @@ extension NSScreen {
         if serial != 0 {
             return "cg:\(vendor):\(model):\(serial):\(builtin)"
         }
-        return "cg:\(vendor):\(model):noserial:\(localizedName):\(builtin)"
+        return "cg:\(vendor):\(model):noserial:\(builtin)"
+    }
+
+    /// 外接显示器连接指纹的兼容匹配集合。
+    ///
+    /// 作用：让升级前保存的 `noserial:<localizedName>` 旧指纹继续命中新版稳定指纹。
+    /// 输入来源：当前显示器的 canonical 指纹和旧版命名规则。
+    /// 输出：包含新版 canonical 指纹、旧版带名称指纹、旧版空名称指纹的集合。
+    /// 调用方：外接显示器弹窗去重、调度器配置迁移、重连状态恢复。
+    /// 副作用：无；只生成内存集合。
+    /// 失败处理：拿不到 NSScreenNumber 时只返回 fallback 指纹。
+    var externalConnectionFingerprintAliases: Set<String> {
+        var aliases: Set<String> = [externalConnectionFingerprint]
+        guard let screenNumber = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return aliases
+        }
+
+        let displayID = CGDirectDisplayID(screenNumber.uint32Value)
+        let serial = CGDisplaySerialNumber(displayID)
+        guard serial == 0 else { return aliases }
+
+        let vendor = CGDisplayVendorNumber(displayID)
+        let model = CGDisplayModelNumber(displayID)
+        let builtin = CGDisplayIsBuiltin(displayID) != 0 ? "builtin" : "external"
+        aliases.insert("cg:\(vendor):\(model):noserial:\(localizedName):\(builtin)")
+        aliases.insert("cg:\(vendor):\(model):noserial::\(builtin)")
+        return aliases
     }
 
     /// 调度器配置使用的物理显示器指纹。
@@ -141,14 +181,13 @@ extension NSScreen {
         )
     }
 
-    /// 用于把历史 fingerprint 映射回当前屏（含旧版无 position 的短指纹）。
+    /// 用于把历史 fingerprint 映射回当前屏（含旧版无 position 的短指纹和外接屏旧连接指纹）。
     var schedulerFingerprintCandidates: [String] {
         let result = [
             wallpaperScreenFingerprint,
             schedulerConfigFingerprint,
             legacyWallpaperScreenFingerprint,
-            externalConnectionFingerprint,
-        ]
+        ] + externalConnectionFingerprintAliases.sorted()
         // 去重但保序
         var seen = Set<String>()
         return result.filter { seen.insert($0).inserted }
